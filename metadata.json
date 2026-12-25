@@ -1,0 +1,6 @@
+{
+  "name": "SIM-ICU Laporan & Apps Script",
+  "description": "Aplikasi web pengelola laporan pasien ICU dan operan jaga Pagi/Siang/Malam dengan generator Google Apps Script siap deploy ke database Google Sheets.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
