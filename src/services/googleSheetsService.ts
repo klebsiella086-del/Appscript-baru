@@ -1,4 +1,4 @@
-import { BedRecord, IcuReport, ShiftKey } from '../types/icu';
+import { BedRecord, IcuReport, SheetDropdownOptions, ShiftKey } from '../types/icu';
 import {
   derivePatientStatus,
   formatIdentityCell,
@@ -35,6 +35,14 @@ export interface MasterTemplateRef {
   name: string;
   webViewLink?: string;
 }
+
+export interface SheetTabMeta {
+  sheetId: number;
+  title: string;
+  index: number;
+}
+
+export type NewTabCarryOverMode = 'carry_over' | 'blank' | 'exact_copy';
 
 export class GoogleApiError extends Error {
   status: number;
@@ -109,26 +117,48 @@ async function fetchJson<T>(url: string, token: string, init?: RequestInit): Pro
 }
 
 /**
+ * Fetches all tabs (sheets) in a spreadsheet sorted by tab position (index).
+ */
+export async function listSpreadsheetTabs(
+  token: string,
+  spreadsheetId: string
+): Promise<{ spreadsheetTitle: string; tabs: SheetTabMeta[] }> {
+  const meta = await fetchJson<{
+    properties: { title: string };
+    sheets: Array<{ properties: { sheetId: number; title: string; index?: number } }>;
+  }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=properties.title,sheets.properties(sheetId,title,index)`,
+    token
+  );
+
+  const tabs: SheetTabMeta[] = (meta.sheets || [])
+    .map((s, idx) => ({
+      sheetId: s.properties.sheetId,
+      title: s.properties.title,
+      index: typeof s.properties.index === 'number' ? s.properties.index : idx,
+    }))
+    .sort((a, b) => a.index - b.index);
+
+  if (tabs.length === 0) {
+    throw new GoogleApiError(404, 'Tab spreadsheet tidak ditemukan.');
+  }
+  return {
+    spreadsheetTitle: meta.properties.title,
+    tabs,
+  };
+}
+
+/**
  * Fetches metadata for the first tab of a spreadsheet so we never hardcode "Sheet1".
  */
 export async function getPrimarySheetMeta(
   token: string,
   spreadsheetId: string
 ): Promise<{ spreadsheetTitle: string; sheetId: number; sheetTitle: string }> {
-  const meta = await fetchJson<{
-    properties: { title: string };
-    sheets: Array<{ properties: { sheetId: number; title: string } }>;
-  }>(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=properties.title,sheets.properties(sheetId,title)`,
-    token
-  );
-
-  const first = meta.sheets?.[0]?.properties;
-  if (!first) {
-    throw new GoogleApiError(404, 'Tab spreadsheet tidak ditemukan.');
-  }
+  const { spreadsheetTitle, tabs } = await listSpreadsheetTabs(token, spreadsheetId);
+  const first = tabs[0];
   return {
-    spreadsheetTitle: meta.properties.title,
+    spreadsheetTitle,
     sheetId: first.sheetId,
     sheetTitle: first.title,
   };
@@ -318,12 +348,136 @@ export function parseSheetMatrixToReport(
   };
 }
 
+function dedupePreserveOrder(items: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of items) {
+    const clean = String(raw || '').trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
+/**
+ * Reads live dataValidation dropdown options directly from columns D (Kategori),
+ * E (Agama), and F (Dokter yang Merawat) in Google Sheets.
+ * Supports both ONE_OF_LIST and ONE_OF_RANGE rules, failing gracefully to empty arrays.
+ */
+export async function readSheetDropdownOptions(
+  token: string,
+  spreadsheetId: string,
+  sheetTitle: string,
+  dataStartRow: number = 8
+): Promise<SheetDropdownOptions> {
+  const empty: SheetDropdownOptions = { kategori: [], agama: [], dokter: [] };
+  try {
+    const endRow = dataStartRow + 25;
+    const rangeParam = encodeURIComponent(
+      formatA1Range(sheetTitle, `D${dataStartRow}:F${endRow}`)
+    );
+    const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?ranges=${rangeParam}&fields=sheets.data.rowData.values.dataValidation`;
+    const res = await fetchJson<{
+      sheets?: Array<{
+        data?: Array<{
+          rowData?: Array<{
+            values?: Array<{
+              dataValidation?: {
+                condition?: {
+                  type?: string;
+                  values?: Array<{ userEnteredValue?: string }>;
+                };
+              };
+            }>;
+          }>;
+        }>;
+      }>;
+    }>(url, token);
+
+    const rowData = res.sheets?.[0]?.data?.[0]?.rowData || [];
+    const collected: [string[], string[], string[]] = [[], [], []];
+    const rangeRefs: [Set<string>, Set<string>, Set<string>] = [
+      new Set(),
+      new Set(),
+      new Set(),
+    ];
+
+    for (const row of rowData) {
+      const cells = row.values || [];
+      for (let colIdx = 0; colIdx < 3; colIdx++) {
+        const cond = cells[colIdx]?.dataValidation?.condition;
+        if (!cond?.type || !cond.values) continue;
+
+        if (cond.type === 'ONE_OF_LIST') {
+          for (const v of cond.values) {
+            if (v.userEnteredValue) collected[colIdx].push(v.userEnteredValue);
+          }
+        } else if (cond.type === 'ONE_OF_RANGE') {
+          for (const v of cond.values) {
+            if (v.userEnteredValue) {
+              rangeRefs[colIdx].add(v.userEnteredValue.replace(/^=/, '').trim());
+            }
+          }
+        }
+      }
+    }
+
+    // Resolve any ONE_OF_RANGE dropdown references (e.g. 'Master'!$A$2:$A$30)
+    for (let colIdx = 0; colIdx < 3; colIdx++) {
+      for (const rawRange of rangeRefs[colIdx]) {
+        try {
+          const normalized = rawRange.includes('!')
+            ? rawRange
+            : formatA1Range(sheetTitle, rawRange);
+          const cleanRange = normalized.replace(/\$/g, '');
+          const rangeRes = await fetchJson<{ values?: string[][] }>(
+            `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+              cleanRange
+            )}?valueRenderOption=FORMATTED_VALUE`,
+            token
+          );
+          for (const r of rangeRes.values || []) {
+            for (const cell of r) {
+              if (cell && String(cell).trim()) collected[colIdx].push(String(cell));
+            }
+          }
+        } catch {
+          // Skip unresolvable external range references gracefully
+        }
+      }
+    }
+
+    return {
+      kategori: dedupePreserveOrder(collected[0]),
+      agama: dedupePreserveOrder(collected[1]),
+      dokter: dedupePreserveOrder(collected[2]),
+    };
+  } catch {
+    return empty;
+  }
+}
+
 export async function readMonthlySpreadsheet(
   token: string,
-  spreadsheetId: string
-): Promise<{ report: IcuReport; sheetTitle: string; spreadsheetTitle: string }> {
-  const meta = await getPrimarySheetMeta(token, spreadsheetId);
-  const range = encodeURIComponent(formatA1Range(meta.sheetTitle, 'A1:L100'));
+  spreadsheetId: string,
+  preferredSheetTitle?: string
+): Promise<{
+  report: IcuReport;
+  sheetId: number;
+  sheetTitle: string;
+  spreadsheetTitle: string;
+  tabs: SheetTabMeta[];
+  dropdownOptions: SheetDropdownOptions;
+}> {
+  const { spreadsheetTitle, tabs } = await listSpreadsheetTabs(token, spreadsheetId);
+  const chosenTab =
+    (preferredSheetTitle && tabs.find((t) => t.title === preferredSheetTitle)) ||
+    tabs[0];
+
+  const range = encodeURIComponent(formatA1Range(chosenTab.title, 'A1:L100'));
   const valRes = await fetchJson<{ values?: string[][] }>(
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${range}?valueRenderOption=FORMATTED_VALUE`,
     token
@@ -331,14 +485,237 @@ export async function readMonthlySpreadsheet(
 
   const report = parseSheetMatrixToReport(
     valRes.values || [],
-    meta.sheetTitle,
-    meta.spreadsheetTitle
+    chosenTab.title,
+    spreadsheetTitle
   );
+  const dropdownOptions = await readSheetDropdownOptions(
+    token,
+    spreadsheetId,
+    chosenTab.title,
+    report.dataStartRow || 8
+  );
+
   return {
     report,
-    sheetTitle: meta.sheetTitle,
-    spreadsheetTitle: meta.spreadsheetTitle,
+    sheetId: chosenTab.sheetId,
+    sheetTitle: chosenTab.title,
+    spreadsheetTitle,
+    tabs,
+    dropdownOptions,
   };
+}
+
+/**
+ * Generates a unique next-day sheet tab name based on the active tab name.
+ * Examples:
+ *   "24" -> "25"
+ *   "24 DES" -> "25 DES"
+ *   "TGL 24" -> "TGL 25"
+ *   "24-12-2026" -> "25-12-2026"
+ *   "DESEMBER 2026" -> "25 DESEMBER 2026" (using tomorrow/today)
+ */
+export function suggestNextSheetTitle(
+  currentTitle: string,
+  existingTitles: string[],
+  referenceDate: Date = new Date()
+): string {
+  const existingSet = new Set(existingTitles.map((t) => t.trim().toLowerCase()));
+  const ensureUnique = (base: string): string => {
+    const clean = base.trim().slice(0, 100) || 'Sheet Baru';
+    if (!existingSet.has(clean.toLowerCase())) return clean;
+    for (let i = 2; i <= 99; i++) {
+      const candidate = `${clean} (${i})`.slice(0, 100);
+      if (!existingSet.has(candidate.toLowerCase())) return candidate;
+    }
+    return `${clean} ${Date.now()}`.slice(0, 100);
+  };
+
+  const trimmed = currentTitle.trim();
+
+  // Pure numeric tab name e.g. "24"
+  if (/^\d{1,2}$/.test(trimmed)) {
+    const n = parseInt(trimmed, 10);
+    if (n >= 1 && n <= 31) {
+      let next = n < 31 ? n + 1 : 1;
+      for (let attempt = 0; attempt < 31; attempt++) {
+        const candidate = String(next);
+        if (!existingSet.has(candidate.toLowerCase())) return candidate;
+        next = next < 31 ? next + 1 : 1;
+      }
+    }
+  }
+
+  // DD-MM-YYYY or DD/MM/YYYY
+  const dmyMatch = trimmed.match(/^(\d{1,2})([-/])(\d{1,2})\2(\d{4})$/);
+  if (dmyMatch) {
+    const day = parseInt(dmyMatch[1], 10);
+    const sep = dmyMatch[2];
+    const month = parseInt(dmyMatch[3], 10);
+    const year = parseInt(dmyMatch[4], 10);
+    const d = new Date(year, month - 1, day);
+    d.setDate(d.getDate() + 1);
+    const nextStr = `${String(d.getDate()).padStart(2, '0')}${sep}${String(
+      d.getMonth() + 1
+    ).padStart(2, '0')}${sep}${d.getFullYear()}`;
+    return ensureUnique(nextStr);
+  }
+
+  // Prefix/suffix day number e.g. "24 DES", "24 DESEMBER", "TGL 24", "Tanggal 24"
+  const leadingDay = trimmed.match(/^(\d{1,2})(\s+.+)$/);
+  if (leadingDay) {
+    const n = parseInt(leadingDay[1], 10);
+    if (n >= 1 && n <= 31) {
+      const next = n < 31 ? n + 1 : 1;
+      return ensureUnique(`${next}${leadingDay[2]}`);
+    }
+  }
+
+  const trailingDay = trimmed.match(/^([^\d]+?)(\s+)(\d{1,2})$/);
+  if (trailingDay) {
+    const n = parseInt(trailingDay[3], 10);
+    if (n >= 1 && n <= 31) {
+      const next = n < 31 ? n + 1 : 1;
+      return ensureUnique(`${trailingDay[1]}${trailingDay[2]}${next}`);
+    }
+  }
+
+  // Default fallback: tomorrow's date in Indonesian short format
+  const tomorrow = new Date(referenceDate);
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  const shortMonth = INDONESIAN_MONTHS[tomorrow.getMonth()].slice(0, 3);
+  return ensureUnique(`${tomorrow.getDate()} ${shortMonth} ${tomorrow.getFullYear()}`);
+}
+
+/**
+ * Nativesly duplicates an existing tab RIGHT NEXT to the current tab (insertSheetIndex: sourceIndex + 1),
+ * preserving 100% of colors, borders, merged headers, formulas, column widths, row heights, and dropdowns!
+ */
+export async function duplicateSheetNextToCurrent({
+  token,
+  spreadsheetId,
+  sourceSheetId,
+  sourceIndex,
+  newSheetName,
+  carryOverMode,
+  sourceReport,
+}: {
+  token: string;
+  spreadsheetId: string;
+  sourceSheetId: number;
+  sourceIndex: number;
+  newSheetName: string;
+  carryOverMode: NewTabCarryOverMode;
+  sourceReport: IcuReport;
+}): Promise<{
+  report: IcuReport;
+  sheetId: number;
+  sheetTitle: string;
+  spreadsheetTitle: string;
+  tabs: SheetTabMeta[];
+  dropdownOptions: SheetDropdownOptions;
+}> {
+  const cleanName = newSheetName.trim().slice(0, 100);
+  if (!cleanName) {
+    throw new GoogleApiError(400, 'Nama sheet baru tidak boleh kosong.');
+  }
+
+  const dupRes = await fetchJson<{
+    replies?: Array<{
+      duplicateSheet?: {
+        properties?: { sheetId: number; title: string; index: number };
+      };
+    }>;
+  }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+    token,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        requests: [
+          {
+            duplicateSheet: {
+              sourceSheetId,
+              insertSheetIndex: sourceIndex + 1,
+              newSheetName: cleanName,
+            },
+          },
+        ],
+      }),
+    }
+  );
+
+  const createdSheetTitle =
+    dupRes.replies?.[0]?.duplicateSheet?.properties?.title || cleanName;
+
+  const pjRow = sourceReport.pjRowNumber || 6;
+  const dataStart = sourceReport.dataStartRow || 8;
+
+  if (carryOverMode === 'carry_over' || carryOverMode === 'blank') {
+    const dataUpdates: Array<{ range: string; values: string[][] }> = [
+      {
+        range: formatA1Range(createdSheetTitle, `G${pjRow}`),
+        values: [['PJ SHIFT : ']],
+      },
+      {
+        range: formatA1Range(createdSheetTitle, `I${pjRow}`),
+        values: [['PJ SHIFT : ']],
+      },
+      {
+        range: formatA1Range(createdSheetTitle, `K${pjRow}`),
+        values: [['PJ SHIFT : ']],
+      },
+    ];
+
+    if (sourceReport.beds.length > 0) {
+      const nextRows = sourceReport.beds.map((bed) => {
+        const status = derivePatientStatus(bed);
+        const keepPatient =
+          carryOverMode === 'carry_over' && (status === 'aktif' || status === 'baru');
+
+        if (!keepPatient) {
+          return [bed.bedLabel, '', '', '', '', '', '', '', '', '', '', ''];
+        }
+
+        const identity = bed.nama.trim()
+          ? formatIdentityCell(bed.nama, bed.rm, bed.umur)
+          : bed.rawIdentity;
+        return [
+          bed.bedLabel,
+          identity,
+          bed.diagnosa,
+          bed.kategori,
+          bed.agama,
+          bed.dokter,
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+        ];
+      });
+
+      const endRow = dataStart + sourceReport.beds.length - 1;
+      dataUpdates.push({
+        range: formatA1Range(createdSheetTitle, `A${dataStart}:L${endRow}`),
+        values: nextRows,
+      });
+    }
+
+    await fetchJson(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
+      token,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          valueInputOption: 'USER_ENTERED',
+          data: dataUpdates,
+        }),
+      }
+    );
+  }
+
+  return readMonthlySpreadsheet(token, spreadsheetId, createdSheetTitle);
 }
 
 /**
@@ -451,8 +828,10 @@ export async function writeReportValuesOnly(
   spreadsheetId: string,
   report: IcuReport
 ): Promise<string> {
-  const meta = await getPrimarySheetMeta(token, spreadsheetId);
-  const sheetTitle = meta.sheetTitle;
+  const { tabs } = await listSpreadsheetTabs(token, spreadsheetId);
+  const targetTab =
+    (report.sheetName && tabs.find((t) => t.title === report.sheetName)) || tabs[0];
+  const sheetTitle = targetTab.title;
   const pjRow = report.pjRowNumber || 6;
   const dataStart = report.dataStartRow || 8;
 

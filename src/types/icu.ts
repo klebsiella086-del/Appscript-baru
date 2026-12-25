@@ -49,4 +49,10 @@ export interface IcuReport {
   lastSavedAt?: string;
 }
 
+export interface SheetDropdownOptions {
+  kategori: string[];
+  agama: string[];
+  dokter: string[];
+}
+
 export type ActiveTab = 'beranda' | 'operan' | 'tabel' | 'statistik' | 'appscript';

@@ -165,6 +165,19 @@ export function getShiftHours(shift: ShiftKey): string {
   }
 }
 
+/**
+ * Determines the currently running hospital shift from local time:
+ * - Pagi: 07:00 – 13:59
+ * - Siang: 14:00 – 20:59
+ * - Malam: 21:00 – 06:59
+ */
+export function getCurrentRunningShift(now: Date = new Date()): ShiftKey {
+  const hour = now.getHours();
+  if (hour >= 7 && hour < 14) return 'pagi';
+  if (hour >= 14 && hour < 21) return 'siang';
+  return 'malam';
+}
+
 export function isOnVentilator(bed: BedRecord): boolean {
   const combined = [
     bed.diagnosa,

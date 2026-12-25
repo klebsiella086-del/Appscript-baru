@@ -16,11 +16,18 @@ import {
   FileSpreadsheet,
   CalendarClock,
   Link2,
+  FilePlus2,
 } from 'lucide-react';
-import { ActiveTab, BedRecord, IcuReport, ShiftKey } from './types/icu';
+import {
+  ActiveTab,
+  BedRecord,
+  IcuReport,
+  SheetDropdownOptions,
+  ShiftKey,
+} from './types/icu';
 import { createBlankTemplateReport } from './data/initialReport';
 import { exportReportToCsv, triggerDownload } from './utils/csv';
-import { derivePatientStatus } from './utils/helpers';
+import { derivePatientStatus, getCurrentRunningShift } from './utils/helpers';
 import {
   clearAccessToken,
   formatAuthErrorMessage,
@@ -33,10 +40,13 @@ import {
   DriveSheetFile,
   GoogleApiError,
   MasterTemplateRef,
+  NewTabCarryOverMode,
+  SheetTabMeta,
   buildCarryOverReport,
   clearSingleBedRow,
   createMonthlyFromTemplate,
   createMonthlySpreadsheet,
+  duplicateSheetNextToCurrent,
   getMonthKey,
   getMonthLabelFromKey,
   getMonthlyTitle,
@@ -59,6 +69,7 @@ import {
   ConfirmRequest,
 } from './components/ConfirmActionModal';
 import { NewMonthModal } from './components/NewMonthModal';
+import { NewSheetTabModal } from './components/NewSheetTabModal';
 import { TemplateSettingsModal } from './components/TemplateSettingsModal';
 
 const TEMPLATE_STORAGE_KEY = 'sim_icu_master_template_v1';
@@ -124,6 +135,13 @@ export default function App() {
   // Google Drive / Sheets state
   const [files, setFiles] = useState<DriveSheetFile[]>([]);
   const [activeFile, setActiveFile] = useState<DriveSheetFile | null>(null);
+  const [tabs, setTabs] = useState<SheetTabMeta[]>([]);
+  const [activeTabMeta, setActiveTabMeta] = useState<SheetTabMeta | null>(null);
+  const [dropdownOptions, setDropdownOptions] = useState<SheetDropdownOptions>({
+    kategori: [],
+    agama: [],
+    dokter: [],
+  });
   const [masterTemplate, setMasterTemplate] = useState<MasterTemplateRef | null>(
     loadSavedTemplate
   );
@@ -133,14 +151,15 @@ export default function App() {
   const [isMutating, setIsMutating] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
 
-  // UI state
+  // UI state (activeShift automatically matches the shift currently running right now)
   const [activeTab, setActiveTab] = useState<ActiveTab>('beranda');
-  const [activeShift, setActiveShift] = useState<ShiftKey>('malam');
+  const [activeShift, setActiveShift] = useState<ShiftKey>(() => getCurrentRunningShift());
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [editingBed, setEditingBed] = useState<BedRecord | null>(null);
-  const [editingShift, setEditingShift] = useState<ShiftKey>('malam');
+  const [editingShift, setEditingShift] = useState<ShiftKey>(() => getCurrentRunningShift());
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
   const [newMonthModalOpen, setNewMonthModalOpen] = useState(false);
+  const [newSheetTabModalOpen, setNewSheetTabModalOpen] = useState(false);
   const [templateModalOpen, setTemplateModalOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -185,13 +204,26 @@ export default function App() {
   }, []);
 
   const openSpreadsheet = useCallback(
-    async (accessToken: string, file: DriveSheetFile) => {
+    async (
+      accessToken: string,
+      file: DriveSheetFile,
+      preferredSheetTitle?: string
+    ) => {
       setIsLoadingReport(true);
       setSyncError(null);
       try {
-        const res = await readMonthlySpreadsheet(accessToken, file.id);
+        const res = await readMonthlySpreadsheet(
+          accessToken,
+          file.id,
+          preferredSheetTitle
+        );
         setActiveFile(file);
         setReport(res.report);
+        setTabs(res.tabs);
+        setDropdownOptions(res.dropdownOptions);
+        setActiveTabMeta(
+          res.tabs.find((t) => t.title === res.sheetTitle) || res.tabs[0] || null
+        );
       } catch (err) {
         handleApiError(err, 'Gagal membaca isi spreadsheet dari Google Sheets.');
       } finally {
@@ -202,7 +234,11 @@ export default function App() {
   );
 
   const refreshDriveFiles = useCallback(
-    async (accessToken: string, preferredFileId?: string) => {
+    async (
+      accessToken: string,
+      preferredFileId?: string,
+      preferredSheetTitle?: string
+    ) => {
       setIsLoadingFiles(true);
       setSyncError(null);
       try {
@@ -212,15 +248,21 @@ export default function App() {
         if (list.length === 0) {
           // If user linked a Master Template URL outside Drive search scope, open it directly
           if (masterTemplate) {
-            await openSpreadsheet(accessToken, {
-              id: masterTemplate.id,
-              name: masterTemplate.name,
-              webViewLink: masterTemplate.webViewLink,
-            });
+            await openSpreadsheet(
+              accessToken,
+              {
+                id: masterTemplate.id,
+                name: masterTemplate.name,
+                webViewLink: masterTemplate.webViewLink,
+              },
+              preferredSheetTitle
+            );
             return;
           }
           setActiveFile(null);
           setReport(null);
+          setTabs([]);
+          setActiveTabMeta(null);
           return;
         }
 
@@ -229,7 +271,7 @@ export default function App() {
           list.find((f) => f.monthKey === currentMonthKey) ||
           list[0];
 
-        await openSpreadsheet(accessToken, chosen);
+        await openSpreadsheet(accessToken, chosen, preferredSheetTitle);
       } catch (err) {
         handleApiError(err, 'Gagal memuat daftar file laporan dari Google Drive.');
       } finally {
@@ -298,10 +340,14 @@ export default function App() {
     setToken(null);
     setFiles([]);
     setActiveFile(null);
+    setTabs([]);
+    setActiveTabMeta(null);
+    setDropdownOptions({ kategori: [], agama: [], dokter: [] });
     setReport(null);
     setNeedsAuth(true);
     setConfirmRequest(null);
     setNewMonthModalOpen(false);
+    setNewSheetTabModalOpen(false);
     setTemplateModalOpen(false);
   };
 
@@ -568,13 +614,70 @@ export default function App() {
             activeFile.id,
             mergedReport
           );
-          const fresh = await readMonthlySpreadsheet(token, activeFile.id);
+          const fresh = await readMonthlySpreadsheet(token, activeFile.id, sheetTitle);
           setReport({ ...fresh.report, sheetName: sheetTitle });
+          setTabs(fresh.tabs);
+          setActiveTabMeta(
+            fresh.tabs.find((t) => t.title === sheetTitle) || fresh.tabs[0] || null
+          );
           setConfirmRequest(null);
           notify(`Berhasil memperbarui ${next.beds.length} bed (warna & dropdown tetap utuh).`);
         } catch (err) {
           setConfirmRequest(null);
           handleApiError(err, 'Gagal memperbarui Google Sheets dari CSV.');
+        } finally {
+          setIsMutating(false);
+        }
+      },
+    });
+  };
+
+  /**
+   * Duplicates the active sheet tab RIGHT NEXT to it (e.g. next date), preserving 100% of
+   * colors, borders, merged headers, formulas, column widths, row heights, and dropdowns.
+   */
+  const handleCreateNextDayTab = (
+    newSheetName: string,
+    mode: NewTabCarryOverMode
+  ) => {
+    if (!token || !activeFile || !activeTabMeta || !report) return;
+    const modeDesc =
+      mode === 'carry_over'
+        ? 'Pasien aktif tetap dibawa; pasien pindah/meninggal, PJ Shift, dan catatan operan dikosongkan.'
+        : mode === 'blank'
+          ? 'Seluruh pasien & shift dikosongkan; nomor bed, warna & dropdown tetap utuh.'
+          : 'Seluruh isi pasien dan catatan shift disalin persis apa adanya.';
+
+    setNewSheetTabModalOpen(false);
+    setConfirmRequest({
+      title: `Tambah sheet "${newSheetName}" di sebelah "${activeTabMeta.title}"?`,
+      description: `Menduplikasi format tab "${activeTabMeta.title}" persis di samping kanannya (warna, border, merge, dan dropdown tetap utuh). ${modeDesc}`,
+      detail: `File: ${activeFile.name} · Tab baru: ${newSheetName}`,
+      confirmLabel: 'Buat Sheet Baru',
+      onConfirm: async () => {
+        setIsMutating(true);
+        setSyncError(null);
+        try {
+          const res = await duplicateSheetNextToCurrent({
+            token,
+            spreadsheetId: activeFile.id,
+            sourceSheetId: activeTabMeta.sheetId,
+            sourceIndex: activeTabMeta.index,
+            newSheetName,
+            carryOverMode: mode,
+            sourceReport: report,
+          });
+          setReport(res.report);
+          setTabs(res.tabs);
+          setDropdownOptions(res.dropdownOptions);
+          setActiveTabMeta(
+            res.tabs.find((t) => t.title === res.sheetTitle) || res.tabs[0] || null
+          );
+          setConfirmRequest(null);
+          notify(`Sheet "${res.sheetTitle}" berhasil ditambahkan di samping "${activeTabMeta.title}".`);
+        } catch (err) {
+          setConfirmRequest(null);
+          handleApiError(err, 'Gagal menambahkan sheet tanggal baru.');
         } finally {
           setIsMutating(false);
         }
@@ -626,6 +729,18 @@ export default function App() {
             setFiles((prev) => [result.file, ...prev]);
             setActiveFile(result.file);
             setReport(result.report);
+            const freshNew = await readMonthlySpreadsheet(
+              token,
+              result.file.id,
+              result.report.sheetName
+            );
+            setTabs(freshNew.tabs);
+            setDropdownOptions(freshNew.dropdownOptions);
+            setActiveTabMeta(
+              freshNew.tabs.find((t) => t.title === freshNew.sheetTitle) ||
+                freshNew.tabs[0] ||
+                null
+            );
             setConfirmRequest(null);
             notify(
               `File "${result.file.name}" berhasil dibuat dengan warna, format & dropdown identik.`
@@ -636,9 +751,13 @@ export default function App() {
               monthKey,
               baseReport
             );
+            const freshNew = await readMonthlySpreadsheet(token, created.id);
             setFiles((prev) => [created, ...prev]);
             setActiveFile(created);
-            setReport(baseReport);
+            setReport(freshNew.report);
+            setTabs(freshNew.tabs);
+            setDropdownOptions(freshNew.dropdownOptions);
+            setActiveTabMeta(freshNew.tabs[0] || null);
             setConfirmRequest(null);
             notify(`File "${created.name}" berhasil dibuat di Google Drive.`);
           }
@@ -834,83 +953,129 @@ export default function App() {
         {/* Page Content */}
         <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-6 sm:px-6 lg:px-8">
           {/* Active Google Sheet & Master Template Bar */}
-          <div className="mb-5 flex flex-col gap-3 rounded-lg border border-slate-200 bg-white p-4 lg:flex-row lg:items-center lg:justify-between">
-            <div className="flex flex-wrap items-center gap-3 min-w-0">
-              <FileSpreadsheet className="h-4 w-4 shrink-0 text-teal-700" />
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-x-2 text-[11px] font-medium text-slate-500">
-                  <span>File Google Sheets aktif</span>
-                  {masterTemplate && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span className="text-teal-700">
-                        Template warna &amp; dropdown: {masterTemplate.name}
-                      </span>
-                    </>
+          <div className="mb-5 rounded-lg border border-slate-200 bg-white p-4">
+            <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+              <div className="flex flex-wrap items-center gap-3 min-w-0">
+                <FileSpreadsheet className="h-4 w-4 shrink-0 text-teal-700" />
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-x-2 text-[11px] font-medium text-slate-500">
+                    <span>File Google Sheets aktif</span>
+                    {masterTemplate && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="text-teal-700">
+                          Template warna &amp; dropdown: {masterTemplate.name}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  {files.length > 0 ? (
+                    <select
+                      value={activeFile?.id || ''}
+                      onChange={(e) => {
+                        const next = files.find((f) => f.id === e.target.value);
+                        if (next && token) void openSpreadsheet(token, next);
+                      }}
+                      aria-label="Pilih file bulanan Google Sheets"
+                      className="mt-0.5 max-w-full rounded border border-slate-200 bg-slate-50 px-2.5 py-1 text-sm font-semibold text-slate-900 focus:border-teal-700 focus:outline-none"
+                    >
+                      {files.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : activeFile ? (
+                    <div className="text-sm font-semibold text-slate-900 truncate">
+                      {activeFile.name}
+                    </div>
+                  ) : (
+                    <div className="text-sm font-medium text-slate-500">
+                      {isLoadingFiles ? 'Memuat daftar file...' : 'Belum ada file di Google Drive'}
+                    </div>
                   )}
                 </div>
-                {files.length > 0 ? (
-                  <select
-                    value={activeFile?.id || ''}
-                    onChange={(e) => {
-                      const next = files.find((f) => f.id === e.target.value);
-                      if (next && token) void openSpreadsheet(token, next);
-                    }}
-                    aria-label="Pilih file bulanan Google Sheets"
-                    className="mt-0.5 max-w-full rounded border border-slate-200 bg-slate-50 px-2.5 py-1 text-sm font-semibold text-slate-900 focus:border-teal-700 focus:outline-none"
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setTemplateModalOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 whitespace-nowrap shrink-0 hover:bg-slate-50"
+                >
+                  <Link2 className="h-3.5 w-3.5 text-teal-700" />
+                  {masterTemplate ? 'Edit Template' : 'Atur Template Master'}
+                </button>
+                {activeFile?.webViewLink && (
+                  <a
+                    href={activeFile.webViewLink}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 whitespace-nowrap shrink-0 hover:bg-slate-50"
                   >
-                    {files.map((f) => (
-                      <option key={f.id} value={f.id}>
-                        {f.name}
-                      </option>
-                    ))}
-                  </select>
-                ) : activeFile ? (
-                  <div className="text-sm font-semibold text-slate-900 truncate">
-                    {activeFile.name}
-                  </div>
-                ) : (
-                  <div className="text-sm font-medium text-slate-500">
-                    {isLoadingFiles ? 'Memuat daftar file...' : 'Belum ada file di Google Drive'}
-                  </div>
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    Buka di Sheets
+                  </a>
                 )}
+                <button
+                  type="button"
+                  disabled={isLoadingFiles || isLoadingReport}
+                  onClick={() =>
+                    token &&
+                    void refreshDriveFiles(token, activeFile?.id, activeTabMeta?.title)
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 whitespace-nowrap shrink-0 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${
+                      isLoadingFiles || isLoadingReport ? 'animate-spin' : ''
+                    }`}
+                  />
+                  Muat Ulang
+                </button>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => setTemplateModalOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 whitespace-nowrap shrink-0 hover:bg-slate-50"
-              >
-                <Link2 className="h-3.5 w-3.5 text-teal-700" />
-                {masterTemplate ? 'Ubah Template' : 'Atur Template Master'}
-              </button>
-              {activeFile?.webViewLink && (
-                <a
-                  href={activeFile.webViewLink}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 whitespace-nowrap shrink-0 hover:bg-slate-50"
-                >
-                  <ExternalLink className="h-3.5 w-3.5" />
-                  Buka di Sheets
-                </a>
-              )}
-              <button
-                type="button"
-                disabled={isLoadingFiles || isLoadingReport}
-                onClick={() => token && void refreshDriveFiles(token, activeFile?.id)}
-                className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 whitespace-nowrap shrink-0 hover:bg-slate-50 disabled:opacity-50"
-              >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 ${
-                    isLoadingFiles || isLoadingReport ? 'animate-spin' : ''
-                  }`}
-                />
-                Muat Ulang
-              </button>
-            </div>
+            {/* Sheet Tabs / Tanggal Switcher & Next-Day Tab Creator */}
+            {activeFile && tabs.length > 0 && (
+              <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3">
+                <span className="text-[11px] font-medium text-slate-500 mr-1 whitespace-nowrap">
+                  Sheet / Tanggal:
+                </span>
+                <div className="flex flex-1 items-center gap-1.5 overflow-x-auto pb-0.5">
+                  {tabs.map((tab) => {
+                    const isSelected = activeTabMeta?.sheetId === tab.sheetId;
+                    return (
+                      <button
+                        key={tab.sheetId}
+                        type="button"
+                        disabled={isLoadingReport}
+                        onClick={() => {
+                          if (!token || !activeFile || isSelected) return;
+                          void openSpreadsheet(token, activeFile, tab.title);
+                        }}
+                        className={`rounded-md border px-2.5 py-1 text-xs whitespace-nowrap shrink-0 transition-colors ${
+                          isSelected
+                            ? 'border-teal-700 bg-teal-50 font-semibold text-teal-900'
+                            : 'border-slate-200 bg-slate-50 font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                        }`}
+                      >
+                        {tab.title}
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    disabled={isMutating || isLoadingReport || !report}
+                    onClick={() => setNewSheetTabModalOpen(true)}
+                    className="inline-flex items-center gap-1 rounded-md border border-dashed border-teal-600 bg-white px-2.5 py-1 text-xs font-medium text-teal-700 whitespace-nowrap shrink-0 transition-colors hover:bg-teal-50 disabled:opacity-50"
+                  >
+                    <FilePlus2 className="h-3.5 w-3.5" />
+                    Sheet Tanggal Baru
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Automatic Month Rollover Banner */}
@@ -1058,6 +1223,8 @@ export default function App() {
       <BedEditorModal
         bed={editingBed}
         initialShift={editingShift}
+        dropdownOptions={dropdownOptions}
+        allBeds={report?.beds || []}
         onClose={() => setEditingBed(null)}
         onSave={handleSaveBed}
         onClearBed={handleClearBed}
@@ -1084,6 +1251,16 @@ export default function App() {
         busy={isMutating}
         onClose={() => setNewMonthModalOpen(false)}
         onCreate={handleCreateMonthFile}
+      />
+
+      <NewSheetTabModal
+        open={newSheetTabModalOpen}
+        currentTab={activeTabMeta}
+        allTabs={tabs}
+        activePatientsCount={activePatientsCount}
+        busy={isMutating}
+        onClose={() => setNewSheetTabModalOpen(false)}
+        onCreate={handleCreateNextDayTab}
       />
 
       <ConfirmActionModal

@@ -1,8 +1,14 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { X, Trash2, Check } from 'lucide-react';
-import { BedRecord, PatientStatus, ShiftKey } from '../types/icu';
+import {
+  BedRecord,
+  PatientStatus,
+  SheetDropdownOptions,
+  ShiftKey,
+} from '../types/icu';
 import {
   derivePatientStatus,
+  extractDoctorsList,
   formatIdentityCell,
   getShiftHours,
   getShiftLabel,
@@ -11,16 +17,54 @@ import {
 interface BedEditorModalProps {
   bed: BedRecord | null;
   initialShift?: ShiftKey;
+  dropdownOptions?: SheetDropdownOptions;
+  allBeds?: BedRecord[];
   onClose: () => void;
   onSave: (updated: BedRecord) => void;
   onClearBed: (bedId: string) => void;
 }
 
-const KATEGORI_OPTIONS = ['NEURO', 'METABOLIK / PARU', 'BEDAH', 'KARDIO', 'OBGYN', 'ANAK'];
+const DEFAULT_KATEGORI_OPTIONS = [
+  'NEURO',
+  'METABOLIK / PARU',
+  'BEDAH',
+  'KARDIO',
+  'OBGYN',
+  'ANAK',
+];
+
+const DEFAULT_AGAMA_OPTIONS = [
+  'Islam',
+  'Kristen',
+  'Katolik',
+  'Hindu',
+  'Buddha',
+  'Konghucu',
+];
+
+const CUSTOM_OPTION_VALUE = '__CUSTOM__';
+
+function mergeUniqueOptions(...lists: string[][]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const list of lists) {
+    for (const item of list) {
+      const clean = item.trim();
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      result.push(clean);
+    }
+  }
+  return result;
+}
 
 export const BedEditorModal: React.FC<BedEditorModalProps> = ({
   bed,
   initialShift = 'malam',
+  dropdownOptions,
+  allBeds = [],
   onClose,
   onSave,
   onClearBed,
@@ -36,11 +80,47 @@ export const BedEditorModal: React.FC<BedEditorModalProps> = ({
   const [dokter, setDokter] = useState('');
   const [diagnosa, setDiagnosa] = useState('');
   const [manualStatus, setManualStatus] = useState<PatientStatus | ''>('');
+  const [customKategori, setCustomKategori] = useState(false);
+  const [customAgama, setCustomAgama] = useState(false);
   const [shifts, setShifts] = useState<BedRecord['shifts']>({
     pagi: { nurse: '', kondisi: '' },
     siang: { nurse: '', kondisi: '' },
     malam: { nurse: '', kondisi: '' },
   });
+
+  const kategoriOptions = useMemo(
+    () =>
+      mergeUniqueOptions(
+        dropdownOptions?.kategori || [],
+        DEFAULT_KATEGORI_OPTIONS,
+        allBeds.map((b) => b.kategori),
+        bed?.kategori ? [bed.kategori] : []
+      ),
+    [dropdownOptions?.kategori, allBeds, bed?.kategori]
+  );
+
+  const agamaOptions = useMemo(
+    () =>
+      mergeUniqueOptions(
+        dropdownOptions?.agama || [],
+        DEFAULT_AGAMA_OPTIONS,
+        allBeds.map((b) => b.agama),
+        bed?.agama ? [bed.agama] : []
+      ),
+    [dropdownOptions?.agama, allBeds, bed?.agama]
+  );
+
+  const dokterOptions = useMemo(
+    () =>
+      mergeUniqueOptions(
+        dropdownOptions?.dokter || [],
+        allBeds.flatMap((b) => extractDoctorsList(b.dokter)),
+        bed?.dokter ? extractDoctorsList(bed.dokter) : []
+      ),
+    [dropdownOptions?.dokter, allBeds, bed?.dokter]
+  );
+
+  const selectedDoctors = useMemo(() => extractDoctorsList(dokter), [dokter]);
 
   useEffect(() => {
     if (!bed) return;
@@ -54,6 +134,8 @@ export const BedEditorModal: React.FC<BedEditorModalProps> = ({
     setDokter(bed.dokter);
     setDiagnosa(bed.diagnosa);
     setManualStatus(bed.manualStatus || '');
+    setCustomKategori(false);
+    setCustomAgama(false);
     setShifts({
       pagi: { ...bed.shifts.pagi },
       siang: { ...bed.shifts.siang },
@@ -188,47 +270,182 @@ export const BedEditorModal: React.FC<BedEditorModalProps> = ({
                 <label htmlFor="edit-kategori" className="mb-1.5 block text-xs font-medium text-slate-700">
                   Kategori Kasus
                 </label>
-                <input
-                  id="edit-kategori"
-                  list="kategori-list"
-                  value={kategori}
-                  onChange={(e) => setKategori(e.target.value)}
-                  placeholder="NEURO"
-                  className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-700 focus:outline-none focus:ring-2 focus:ring-teal-700/20"
-                />
-                <datalist id="kategori-list">
-                  {KATEGORI_OPTIONS.map((k) => (
-                    <option key={k} value={k} />
-                  ))}
-                </datalist>
+                {customKategori ? (
+                  <div className="flex gap-1.5">
+                    <input
+                      id="edit-kategori"
+                      type="text"
+                      value={kategori}
+                      onChange={(e) => setKategori(e.target.value)}
+                      placeholder="Ketik kategori..."
+                      className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-700 focus:outline-none focus:ring-2 focus:ring-teal-700/20"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setCustomKategori(false)}
+                      className="rounded-md border border-slate-300 bg-slate-50 px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100 shrink-0"
+                    >
+                      Pilih
+                    </button>
+                  </div>
+                ) : (
+                  <select
+                    id="edit-kategori"
+                    value={
+                      kategoriOptions.some(
+                        (opt) => opt.toLowerCase() === kategori.trim().toLowerCase()
+                      )
+                        ? kategoriOptions.find(
+                            (opt) => opt.toLowerCase() === kategori.trim().toLowerCase()
+                          ) || ''
+                        : kategori.trim()
+                          ? CUSTOM_OPTION_VALUE
+                          : ''
+                    }
+                    onChange={(e) => {
+                      if (e.target.value === CUSTOM_OPTION_VALUE) {
+                        setCustomKategori(true);
+                      } else {
+                        setKategori(e.target.value);
+                      }
+                    }}
+                    className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-teal-700 focus:outline-none focus:ring-2 focus:ring-teal-700/20"
+                  >
+                    <option value="">-- Pilih Kategori --</option>
+                    {kategoriOptions.map((opt) => (
+                      <option key={opt} value={opt}>
+                        {opt}
+                      </option>
+                    ))}
+                    <option value={CUSTOM_OPTION_VALUE}>+ Ketik manual lainnya...</option>
+                  </select>
+                )}
               </div>
 
               <div>
                 <label htmlFor="edit-agama" className="mb-1.5 block text-xs font-medium text-slate-700">
                   Agama
                 </label>
-                <input
-                  id="edit-agama"
-                  type="text"
-                  value={agama}
-                  onChange={(e) => setAgama(e.target.value)}
-                  placeholder="Islam"
-                  className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-700 focus:outline-none focus:ring-2 focus:ring-teal-700/20"
-                />
+                {customAgama ? (
+                  <div className="flex gap-1.5">
+                    <input
+                      id="edit-agama"
+                      type="text"
+                      value={agama}
+                      onChange={(e) => setAgama(e.target.value)}
+                      placeholder="Ketik agama..."
+                      className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-700 focus:outline-none focus:ring-2 focus:ring-teal-700/20"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setCustomAgama(false)}
+                      className="rounded-md border border-slate-300 bg-slate-50 px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100 shrink-0"
+                    >
+                      Pilih
+                    </button>
+                  </div>
+                ) : (
+                  <select
+                    id="edit-agama"
+                    value={
+                      agamaOptions.some(
+                        (opt) => opt.toLowerCase() === agama.trim().toLowerCase()
+                      )
+                        ? agamaOptions.find(
+                            (opt) => opt.toLowerCase() === agama.trim().toLowerCase()
+                          ) || ''
+                        : agama.trim()
+                          ? CUSTOM_OPTION_VALUE
+                          : ''
+                    }
+                    onChange={(e) => {
+                      if (e.target.value === CUSTOM_OPTION_VALUE) {
+                        setCustomAgama(true);
+                      } else {
+                        setAgama(e.target.value);
+                      }
+                    }}
+                    className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-teal-700 focus:outline-none focus:ring-2 focus:ring-teal-700/20"
+                  >
+                    <option value="">-- Pilih Agama --</option>
+                    {agamaOptions.map((opt) => (
+                      <option key={opt} value={opt}>
+                        {opt}
+                      </option>
+                    ))}
+                    <option value={CUSTOM_OPTION_VALUE}>+ Ketik manual lainnya...</option>
+                  </select>
+                )}
               </div>
 
               <div className="sm:col-span-2">
-                <label htmlFor="edit-dokter" className="mb-1.5 block text-xs font-medium text-slate-700">
+                <label htmlFor="edit-dokter-select" className="mb-1.5 block text-xs font-medium text-slate-700">
                   Dokter yang Merawat (DPJP)
                 </label>
-                <input
-                  id="edit-dokter"
-                  type="text"
-                  value={dokter}
-                  onChange={(e) => setDokter(e.target.value)}
-                  placeholder="dr. Erwin SpAn, dr. Wiwit SpN"
-                  className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-700 focus:outline-none focus:ring-2 focus:ring-teal-700/20"
-                />
+                <div className="space-y-2">
+                  <select
+                    id="edit-dokter-select"
+                    value=""
+                    onChange={(e) => {
+                      const picked = e.target.value;
+                      if (!picked) return;
+                      const exists = selectedDoctors.some(
+                        (d) => d.toLowerCase() === picked.toLowerCase()
+                      );
+                      if (!exists) {
+                        setDokter([...selectedDoctors, picked].join(', '));
+                      }
+                    }}
+                    className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-teal-700 focus:outline-none focus:ring-2 focus:ring-teal-700/20"
+                  >
+                    <option value="">
+                      {dokterOptions.length > 0
+                        ? '-- Pilih dari daftar DPJP untuk menambahkan --'
+                        : '-- Belum ada daftar DPJP di dropdown Sheets --'}
+                    </option>
+                    {dokterOptions.map((opt) => (
+                      <option key={opt} value={opt}>
+                        {opt}
+                      </option>
+                    ))}
+                  </select>
+
+                  {selectedDoctors.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {selectedDoctors.map((doc) => (
+                        <span
+                          key={doc}
+                          className="inline-flex items-center gap-1 rounded-md border border-teal-200 bg-teal-50 px-2 py-0.5 text-xs font-medium text-teal-900"
+                        >
+                          {doc}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDokter(
+                                selectedDoctors
+                                  .filter((d) => d.toLowerCase() !== doc.toLowerCase())
+                                  .join(', ')
+                              )
+                            }
+                            aria-label={`Hapus ${doc}`}
+                            className="rounded p-0.5 text-teal-700 hover:bg-teal-100 hover:text-teal-950"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  <input
+                    id="edit-dokter"
+                    type="text"
+                    value={dokter}
+                    onChange={(e) => setDokter(e.target.value)}
+                    placeholder="Atau ketik manual (pisahkan koma): dr. Erwin SpAn, dr. Wiwit SpN"
+                    className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-teal-700 focus:outline-none focus:ring-2 focus:ring-teal-700/20"
+                  />
+                </div>
               </div>
 
               <div>

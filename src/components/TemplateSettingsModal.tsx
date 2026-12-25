@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { X, Link2, Check, Trash2 } from 'lucide-react';
+import { X, Link2, Check, Trash2, ExternalLink, Pencil } from 'lucide-react';
 import {
   DriveSheetFile,
   MasterTemplateRef,
@@ -26,6 +26,7 @@ export const TemplateSettingsModal: React.FC<TemplateSettingsModalProps> = ({
   onSaveTemplate,
   onOpenExistingById,
 }) => {
+  const [nameInput, setNameInput] = useState('');
   const [urlInput, setUrlInput] = useState('');
   const [verifying, setVerifying] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -33,19 +34,46 @@ export const TemplateSettingsModal: React.FC<TemplateSettingsModalProps> = ({
 
   useEffect(() => {
     if (!open) return;
+    setNameInput(currentTemplate?.name || '');
     setUrlInput(currentTemplate?.webViewLink || currentTemplate?.id || '');
     setError(null);
-    setOpenImmediately(true);
+    setOpenImmediately(!currentTemplate);
   }, [open, currentTemplate]);
 
   if (!open) return null;
 
   const handleSaveUrl = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!token) return;
     const id = extractSpreadsheetId(urlInput);
     if (!id) {
       setError('Tempel link lengkap Google Sheets (https://docs.google.com/spreadsheets/d/...) atau Spreadsheet ID yang valid.');
+      return;
+    }
+
+    const canonicalUrl = `https://docs.google.com/spreadsheets/d/${id}/edit`;
+    const customName = nameInput.trim();
+
+    // If user only edited the display label for the already-saved template ID, save directly
+    if (currentTemplate && id === currentTemplate.id && customName) {
+      const updatedRef: MasterTemplateRef = {
+        id,
+        name: customName,
+        webViewLink: canonicalUrl,
+      };
+      onSaveTemplate(updatedRef);
+      if (openImmediately) {
+        onOpenExistingById({
+          id,
+          name: updatedRef.name,
+          webViewLink: updatedRef.webViewLink,
+        });
+      }
+      onClose();
+      return;
+    }
+
+    if (!token) {
+      setError('Sesi Google belum tersedia. Silakan masuk kembali.');
       return;
     }
 
@@ -55,8 +83,11 @@ export const TemplateSettingsModal: React.FC<TemplateSettingsModalProps> = ({
       const meta = await getPrimarySheetMeta(token, id);
       const ref: MasterTemplateRef = {
         id,
-        name: meta.spreadsheetTitle,
-        webViewLink: `https://docs.google.com/spreadsheets/d/${id}/edit`,
+        name:
+          customName && (!currentTemplate || id === currentTemplate.id)
+            ? customName
+            : meta.spreadsheetTitle,
+        webViewLink: canonicalUrl,
       };
       onSaveTemplate(ref);
       if (openImmediately) {
@@ -96,8 +127,7 @@ export const TemplateSettingsModal: React.FC<TemplateSettingsModalProps> = ({
               Template Acuan (Warna, Format &amp; Dropdown)
             </h2>
             <p className="mt-1 text-xs leading-relaxed text-slate-500">
-              Hubungkan file Google Sheets master Anda (misalnya{' '}
-              <strong>Salinan LAPORAN PASIEN BULAN DESEMBER 2026</strong>). Setiap bulan &amp; tahun
+              Hubungkan atau ubah link file Google Sheets master Anda. Setiap bulan &amp; tahun
               berikutnya, aplikasi menyalin seluruh <strong>warna, border, merge, dan dropdown</strong>{' '}
               secara utuh dari template ini tanpa merubah formatnya.
             </p>
@@ -113,7 +143,45 @@ export const TemplateSettingsModal: React.FC<TemplateSettingsModalProps> = ({
           </button>
         </div>
 
-        <form onSubmit={handleSaveUrl} className="mt-5 space-y-4">
+        {currentTemplate && (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-md border border-teal-200 bg-teal-50/70 px-3.5 py-2.5 text-xs">
+            <div className="min-w-0">
+              <div className="font-medium text-teal-900">Master template tersimpan</div>
+              <div className="truncate font-semibold text-teal-950">{currentTemplate.name}</div>
+            </div>
+            <a
+              href={
+                currentTemplate.webViewLink ||
+                `https://docs.google.com/spreadsheets/d/${currentTemplate.id}/edit`
+              }
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-md border border-teal-300 bg-white px-2.5 py-1.5 font-medium text-teal-800 whitespace-nowrap shrink-0 hover:bg-teal-50"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              Edit di Sheets
+            </a>
+          </div>
+        )}
+
+        <form onSubmit={handleSaveUrl} className="mt-4 space-y-4">
+          <div>
+            <label htmlFor="tpl-name" className="mb-1.5 block text-xs font-medium text-slate-700">
+              Nama / Label Template (opsional)
+            </label>
+            <div className="relative">
+              <Pencil className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              <input
+                id="tpl-name"
+                type="text"
+                value={nameInput}
+                onChange={(e) => setNameInput(e.target.value)}
+                placeholder="Otomatis mengikuti nama file di Google Sheets"
+                className="w-full rounded-md border border-slate-300 bg-white py-2 pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-700 focus:outline-none focus:ring-2 focus:ring-teal-700/20"
+              />
+            </div>
+          </div>
+
           <div>
             <label htmlFor="tpl-url" className="mb-1.5 block text-xs font-medium text-slate-700">
               Link atau ID Google Sheets Master Template
@@ -124,11 +192,19 @@ export const TemplateSettingsModal: React.FC<TemplateSettingsModalProps> = ({
                 id="tpl-url"
                 type="text"
                 value={urlInput}
-                onChange={(e) => setUrlInput(e.target.value)}
+                onChange={(e) => {
+                  setUrlInput(e.target.value);
+                  if (error) setError(null);
+                }}
                 placeholder="https://docs.google.com/spreadsheets/d/..."
                 className="w-full rounded-md border border-slate-300 bg-white py-2 pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-700 focus:outline-none focus:ring-2 focus:ring-teal-700/20"
               />
             </div>
+            {currentTemplate && (
+              <p className="mt-1 text-[11px] text-slate-500">
+                Ubah link/ID di atas untuk mengganti file acuan, atau ubah nama labelnya lalu simpan.
+              </p>
+            )}
           </div>
 
           <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-600 select-none">
