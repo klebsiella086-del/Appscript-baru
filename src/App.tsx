@@ -23,7 +23,9 @@ import { exportReportToCsv, triggerDownload } from './utils/csv';
 import { derivePatientStatus } from './utils/helpers';
 import {
   clearAccessToken,
+  formatAuthErrorMessage,
   googleSignIn,
+  googleSignInRedirect,
   initAuth,
   logout,
 } from './services/googleAuth';
@@ -239,21 +241,25 @@ export default function App() {
 
   useEffect(() => {
     const unsubscribe = initAuth(
-      (signedInUser, accessToken) => {
+      (signedInUser, accessToken, fromRedirect) => {
         setUser(signedInUser);
         setToken(accessToken);
         setNeedsAuth(false);
         setIsCheckingAuth(false);
+        if (fromRedirect) {
+          void refreshDriveFiles(accessToken);
+        }
       },
-      () => {
+      (notice) => {
         setUser(null);
         setToken(null);
         setNeedsAuth(true);
         setIsCheckingAuth(false);
+        if (notice) setAuthNotice(notice);
       }
     );
     return unsubscribe;
-  }, []);
+  }, [refreshDriveFiles]);
 
   const handleSignIn = async () => {
     setIsLoggingIn(true);
@@ -268,10 +274,20 @@ export default function App() {
       }
     } catch (err) {
       console.error('Google sign-in failed:', err);
-      setAuthNotice(
-        'Proses masuk dibatalkan atau pop-up terblokir. Izinkan pop-up browser lalu coba lagi.'
-      );
+      setAuthNotice(formatAuthErrorMessage(err));
     } finally {
+      setIsLoggingIn(false);
+    }
+  };
+
+  const handleSignInRedirect = async () => {
+    setIsLoggingIn(true);
+    setAuthNotice(null);
+    try {
+      await googleSignInRedirect();
+    } catch (err) {
+      console.error('Google redirect sign-in failed:', err);
+      setAuthNotice(formatAuthErrorMessage(err));
       setIsLoggingIn(false);
     }
   };
@@ -683,6 +699,7 @@ export default function App() {
     return (
       <GoogleAuthScreen
         onSignIn={handleSignIn}
+        onSignInRedirect={handleSignInRedirect}
         isSigningIn={isLoggingIn}
         notice={authNotice}
       />

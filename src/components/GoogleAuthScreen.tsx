@@ -1,17 +1,22 @@
 import React from 'react';
 import { FileSpreadsheet, FolderPlus, RefreshCw } from 'lucide-react';
+import { isTopLevelWindow } from '../services/googleAuth';
 
 interface GoogleAuthScreenProps {
   onSignIn: () => void;
+  onSignInRedirect?: () => void;
   isSigningIn: boolean;
   notice?: string | null;
 }
 
 export const GoogleAuthScreen: React.FC<GoogleAuthScreenProps> = ({
   onSignIn,
+  onSignInRedirect,
   isSigningIn,
   notice,
 }) => {
+  const showRedirectOption = isTopLevelWindow() && Boolean(onSignInRedirect);
+
   return (
     <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4 py-12">
       <div className="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-8">
@@ -50,13 +55,23 @@ export const GoogleAuthScreen: React.FC<GoogleAuthScreenProps> = ({
         {notice && (
           <div
             role="alert"
-            className="mt-5 rounded-md border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs leading-relaxed text-amber-900"
+            className="mt-5 rounded-md border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs leading-relaxed text-amber-900 break-words"
           >
-            {notice}
+            <p>{notice}</p>
+            {notice.includes('auth/network-request-failed') && (
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="mt-2 inline-flex items-center gap-1.5 font-semibold text-amber-950 underline underline-offset-2 hover:text-amber-700"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Muat ulang halaman
+              </button>
+            )}
           </div>
         )}
 
-        <div className="mt-7">
+        <div className="mt-7 space-y-2.5">
           <button
             type="button"
             onClick={onSignIn}
@@ -92,6 +107,17 @@ export const GoogleAuthScreen: React.FC<GoogleAuthScreenProps> = ({
               {isSigningIn ? 'Menghubungkan ke Google...' : 'Sign in with Google'}
             </span>
           </button>
+
+          {showRedirectOption && (
+            <button
+              type="button"
+              onClick={onSignInRedirect}
+              disabled={isSigningIn}
+              className="w-full rounded-md py-2 text-xs font-medium text-teal-700 transition-colors hover:bg-teal-50 hover:text-teal-900 disabled:opacity-60"
+            >
+              Pop-up terblokir di HP? Masuk tanpa pop-up
+            </button>
+          )}
         </div>
 
         <p className="mt-4 text-center text-xs text-slate-400">
